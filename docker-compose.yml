@@ -1,0 +1,114 @@
+name: predictive-maintenance
+
+# Start everything:   docker compose up --build
+# Dashboard:          http://localhost:8501
+# Spark UI:           http://localhost:4040
+
+services:
+  # ---------------------------------------------------------------- Kafka (KRaft, no ZooKeeper)
+  kafka:
+    image: apache/kafka:4.0.0
+    hostname: kafka
+    ports:
+      - "9094:9094"            # for clients on your own PC (localhost:9094)
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+
+  # Creates the topic once Kafka is up, then exits
+  kafka-init:
+    image: apache/kafka:4.0.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command: >
+      "/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists
+      --topic machine-sensors --partitions 3 --replication-factor 1 &&
+      /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic machine-sensors"
+    restart: "no"
+
+  # ---------------------------------------------------------------- offline training (runs once)
+  trainer:
+    build: ./spark
+    command: ["python", "-u", "train.py"]
+    environment:
+      SPARK_DRIVER_MEMORY: 2g
+      RETRAIN: ${RETRAIN:-false}   # RETRAIN=true docker compose up  -> train again
+    volumes:
+      - ./data:/app/data
+      - ./models:/app/models
+      - ./output:/app/output
+    restart: "no"
+
+  # ---------------------------------------------------------------- producer
+  producer:
+    build: ./producer
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      trainer:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      KAFKA_TOPIC: machine-sensors
+      EVENTS_PER_SECOND: "2"
+      N_MACHINES: "5"
+      LOOP: "true"
+    volumes:
+      - ./data:/app/data:ro
+    restart: on-failure
+
+  # ---------------------------------------------------------------- Spark Structured Streaming
+  spark-stream:
+    build: ./spark
+    command: ["python", "-u", "stream.py"]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      trainer:
+        condition: service_completed_successfully
+    ports:
+      - "4040:4040"            # Spark UI
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      KAFKA_TOPIC: machine-sensors
+      SPARK_DRIVER_MEMORY: 2g
+      TRIGGER_INTERVAL: "3 seconds"
+    volumes:
+      - ./models:/app/models:ro
+      - ./output:/app/output
+      - ivy-cache:/root/.ivy2   # Kafka connector jars are downloaded only once
+    restart: on-failure
+
+  # ---------------------------------------------------------------- live dashboard
+  dashboard:
+    build: ./dashboard
+    depends_on:
+      - spark-stream
+    ports:
+      - "8501:8501"
+    environment:
+      OUTPUT_DIR: /app/output
+    volumes:
+      - ./output:/app/output:ro
+
+volumes:
+  ivy-cache:
